@@ -1,9 +1,10 @@
 """A Python client for the MeteoLux API."""
 
-import typing
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import quote
 
-import httpx
+import httpx2
+from pydantic import TypeAdapter
 
 from .exceptions import NotFoundError
 from .models import (
@@ -18,7 +19,7 @@ from .models import (
 
 
 class AsyncMeteoLuxClient:
-  """A Python client for the MeteoLux API, built with httpx and Pydantic.
+  """A Python client for the MeteoLux API, built with httpx2 and Pydantic.
 
   This client is generated from the OpenAPI specification and provides
   methods for all available endpoints, returning structured Pydantic models.
@@ -27,64 +28,67 @@ class AsyncMeteoLuxClient:
   def __init__(
     self,
     base_url: str = 'https://metapi.ana.lu/api/v1',
-    session: httpx.AsyncClient | None = None,
+    session: httpx2.AsyncClient | None = None,
     timeout: int = 10,
   ) -> None:
     """Initializes the client with the base URL.
 
     Args:
         base_url (str): The base URL for the API.
-        session (httpx.AsyncClient, optional): An optional session to use.
-        timeout (int, optional): The maximum number of seconds to wait before timing out a request.
+        session (httpx2.AsyncClient | None): An optional session to use. The caller stays responsible for closing it.
+        timeout (int): The maximum number of seconds to wait before timing out a request, ignored if a session is given.
     """
     if base_url.endswith('/'):
       base_url = base_url[:-1]
 
     self.base_url = base_url
+    self._close_client = session is None
 
     if session is None:
-      self.client = httpx.AsyncClient(timeout=timeout)
+      self.client = httpx2.AsyncClient(timeout=timeout)
     else:
       self.client = session
 
-  async def _request(self, method: str, endpoint: str, response_model: Any | None = None, **kwargs: Any) -> Any:
-    """Internal method to handle all API requests and common error handling.
+  async def _send(self, method: str, endpoint: str, params: dict[str, str] | None = None, json: dict[str, Any] | None = None) -> httpx2.Response:
+    """Send a request and handle common errors.
 
     Args:
         method (str): The HTTP method (e.g., "GET", "POST").
         endpoint (str): The API endpoint path.
-        response_model (Optional[Any]): The Pydantic model to use for response parsing.
-        **kwargs: Additional arguments for the httpx request (e.g., params, json).
+        params (dict[str, str] | None): The query parameters.
+        json (dict[str, Any] | None): The JSON request body.
 
     Returns:
-        Any: The Pydantic model instance or raw JSON data.
+        httpx2.Response: The successful response.
 
     Raises:
         NotFoundError: If the API returns a 404 Not Found status code.
-        httpx.HTTPStatusError: If the response status code is another error.
-        httpx.RequestError: For network-related issues.
+        httpx2.HTTPStatusError: If the response status code is another error.
     """
-    _endpoint = f'{self.base_url}{endpoint}'
+    response = await self.client.request(method, f'{self.base_url}{endpoint}', params=params, json=json)
 
     try:
-      response = await self.client.request(method, _endpoint, **kwargs)
       response.raise_for_status()
-
-      if response.status_code == 204:
-        return None
-
-      data = response.json()
-      if response_model:
-        return response_model.model_validate(data)
-      return data
-
-    except httpx.HTTPStatusError as exc:
+    except httpx2.HTTPStatusError as exc:
       if exc.response.status_code == 404:
         raise NotFoundError(detail=exc.response.text) from exc
+      raise
 
-      raise
-    except httpx.RequestError:
-      raise
+    return response
+
+  async def _get[T](self, endpoint: str, response_type: type[T], params: dict[str, str] | None = None) -> T:
+    """Get an endpoint and validate the JSON response.
+
+    Args:
+        endpoint (str): The API endpoint path.
+        response_type (type[T]): The Pydantic model or type of the response.
+        params (dict[str, str] | None): The query parameters.
+
+    Returns:
+        T: The validated response.
+    """
+    response = await self._send('GET', endpoint, params=params)
+    return TypeAdapter(response_type).validate_json(response.content)
 
   # --- ATC Endpoints ---
 
@@ -97,7 +101,7 @@ class AsyncMeteoLuxClient:
         ATCReport: An ATCReport Pydantic model instance.
     """
     endpoint = '/atc/report'
-    return await self._request('GET', endpoint, response_model=ATCReport)
+    return await self._get(endpoint, ATCReport)
 
   # --- HVD Endpoints ---
 
@@ -110,7 +114,7 @@ class AsyncMeteoLuxClient:
         ObservationResponse: An ObservationResponse Pydantic model instance.
     """
     endpoint = '/hvd/observations'
-    return await self._request('GET', endpoint, response_model=ObservationResponse)
+    return await self._get(endpoint, ObservationResponse)
 
   async def get_observations_metadata_hvd(self) -> ObservationMetadataResponse:
     """Return observations metadata.
@@ -121,32 +125,32 @@ class AsyncMeteoLuxClient:
         ObservationMetadataResponse: An ObservationMetadataResponse Pydantic model instance.
     """
     endpoint = '/hvd/observations/metadata'
-    return await self._request('GET', endpoint, response_model=ObservationMetadataResponse)
+    return await self._get(endpoint, ObservationMetadataResponse)
 
-  async def get_station_information_hvd(self, station_id: str) -> list[Any]:
+  async def get_station_information_hvd(self, station_id: str) -> dict[str, Any]:
     """Return station information, by ID.
 
     Corresponds to GET /hvd/stations/{station_id}.
 
     Args:
-        station_id (str): The ID of the station to retrieve.
+        station_id (str): The ID of the station to retrieve, e.g. "LUX0000001".
 
     Returns:
-        Any: Station data from the response. The OpenAPI spec indicates the return type is a list of Stations.
+        dict[str, Any]: The response, with the station in `data`.
     """
-    endpoint = f'/hvd/stations/{station_id}'
-    return await self._request('GET', endpoint)
+    endpoint = f'/hvd/stations/{quote(station_id, safe="")}'
+    return await self._get(endpoint, dict[str, Any])
 
-  async def get_all_station_information_hvd(self) -> list[Any]:
+  async def get_all_station_information_hvd(self) -> dict[str, Any]:
     """Return all station information.
 
     Corresponds to GET /hvd/stations.
 
     Returns:
-        list[Any]: A list of station objects. The OpenAPI spec indicates the return type is a list of Stations.
+        dict[str, Any]: The response, with the list of stations in `data`.
     """
     endpoint = '/hvd/stations'
-    return await self._request('GET', endpoint)
+    return await self._get(endpoint, dict[str, Any])
 
   # --- MetApp Endpoints ---
 
@@ -157,9 +161,9 @@ class AsyncMeteoLuxClient:
 
     Args:
         langcode (str): The language code (fr, de, en, lb).
-        city (Optional[int]): The city ID.
-        lat (Optional[float]): Latitude.
-        long (Optional[float]): Longitude.
+        city (int | None): The city ID.
+        lat (float | None): Latitude.
+        long (float | None): Longitude.
 
     Returns:
         WeatherResponse: A WeatherResponse Pydantic model instance.
@@ -172,7 +176,7 @@ class AsyncMeteoLuxClient:
       params['lat'] = str(lat)
     if long is not None:
       params['long'] = str(long)
-    return await self._request('GET', endpoint, params=params, response_model=WeatherResponse)
+    return await self._get(endpoint, WeatherResponse, params=params)
 
   async def update_user(self, user_data: User) -> None:
     """Add or update a user's token and preferences.
@@ -183,7 +187,7 @@ class AsyncMeteoLuxClient:
         user_data (User): A Pydantic User model instance.
     """
     endpoint = '/metapp/user'
-    await self._request('POST', endpoint, json=user_data.model_dump(by_alias=True))
+    await self._send('POST', endpoint, json=user_data.model_dump(by_alias=True))
 
   async def get_bookmarks(self, langcode: str = 'fr', lat: float | None = None, long: float | None = None) -> Bookmarks:
     """Return all cities and the closest one if lat/long are given.
@@ -192,8 +196,8 @@ class AsyncMeteoLuxClient:
 
     Args:
         langcode (str): The language code (fr, de, en, lb).
-        lat (Optional[float]): Latitude.
-        long (Optional[float]): Longitude.
+        lat (float | None): Latitude.
+        long (float | None): Longitude.
 
     Returns:
         Bookmarks: A Bookmarks Pydantic model instance.
@@ -204,9 +208,9 @@ class AsyncMeteoLuxClient:
       params['lat'] = str(lat)
     if long is not None:
       params['long'] = str(long)
-    return await self._request('GET', endpoint, params=params, response_model=Bookmarks)
+    return await self._get(endpoint, Bookmarks, params=params)
 
-  async def get_interface_texts(self, lang: typing.Literal['fr', 'de', 'en', 'lb'] = 'fr') -> dict[str, Any]:
+  async def get_interface_texts(self, lang: Literal['fr', 'de', 'en', 'lb'] = 'fr') -> dict[str, Any]:
     """Return translated interface texts for the mobile app.
 
     Note: The spec for this endpoint's response is an un-typed object.
@@ -214,28 +218,28 @@ class AsyncMeteoLuxClient:
     Corresponds to GET /metapp/text.
 
     Args:
-        lang (str): The language code (fr, de, en, lb).
+        lang (Literal['fr', 'de', 'en', 'lb']): The language code (fr, de, en, lb).
 
     Returns:
         dict[str, Any]: A dictionary with translated strings.
     """
     endpoint = '/metapp/text'
     params = {'lang': lang}
-    return await self._request('GET', endpoint, params=params)
+    return await self._get(endpoint, dict[str, Any], params=params)
 
-  async def stream_image(self, filename: str) -> httpx.Response:
-    """Stream an image from the cluster.
+  async def stream_image(self, filename: str) -> httpx2.Response:
+    """Get an image, e.g. of the radar or satellite.
 
     Corresponds to GET /metapp/image/{filename}.
 
     Args:
-        filename (str): The name of the image file.
+        filename (str): The name of the image file, which is the last part of `ImageOut.url`.
 
     Returns:
-        httpx.Response: The raw httpx Response object to handle streaming.
+        httpx2.Response: The response, with the image in `content`.
     """
-    endpoint = f'/metapp/image/{filename}'
-    return await self.client.get(endpoint, timeout=10.0)
+    endpoint = f'/metapp/image/{quote(filename, safe="")}'
+    return await self._send('GET', endpoint)
 
   async def get_observations_metapp(self) -> list[Any]:
     """Return participative observations in the last 30 minutes.
@@ -248,7 +252,7 @@ class AsyncMeteoLuxClient:
         list[Any]: A list of objects.
     """
     endpoint = '/metapp/observations'
-    return await self._request('GET', endpoint)
+    return await self._get(endpoint, list[Any])
 
   async def add_observation(self, observation_data: InObservation) -> str:
     """Add a new observation.
@@ -262,8 +266,10 @@ class AsyncMeteoLuxClient:
         str: The successful response message.
     """
     endpoint = '/metapp/observation'
-    return await self._request('POST', endpoint, json=observation_data.model_dump())
+    response = await self._send('POST', endpoint, json=observation_data.model_dump())
+    return TypeAdapter(str).validate_json(response.content)
 
   async def close(self) -> None:
-    """Closes the httpx client."""
-    await self.client.aclose()
+    """Closes the httpx2 client, unless it was passed in by the caller."""
+    if self._close_client:
+      await self.client.aclose()

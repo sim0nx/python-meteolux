@@ -35,9 +35,12 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
-          python-version: ${{env.PYTHON_LATEST}}
+          python-version: "3.14"
 
       - run: |
           python3 -m pip install uv
-          uv sync --group dev
-          uv run mypy --config-file pyproject.toml meteolux
+          uv sync --group dev --group test
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run ty check
+      - run: uv run pydoclint meteolux

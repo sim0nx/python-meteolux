@@ -45,10 +45,18 @@ repos:
         language: system
         types: [python]
 
-      - id: mypy
-        name: mypy
-        entry: uv run mypy
-        files: rt
+      - id: ty
+        name: ty
+        entry: uv run --group test ty check
+        pass_filenames: false
         require_serial: true
-        language: python
+        language: system
+        types: [python]
+
+      - id: pydoclint
+        name: pydoclint
+        entry: uv run pydoclint
+        files: ^meteolux/
+        require_serial: true
+        language: system
         types: [python]

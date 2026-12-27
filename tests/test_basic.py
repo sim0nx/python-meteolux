@@ -1,23 +1,50 @@
 import json
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
+from pydantic import ValidationError
 
 from meteolux.async_api import AsyncMeteoLuxClient
 from meteolux.exceptions import NotFoundError
 from meteolux.models import (
   ATCReport,
   Bookmarks,
+  InObservation,
   ObservationMetadataResponse,
   WeatherResponse,
 )
 
 
+def mock_client(path: str, response: httpx2.Response, params: dict[str, str] | None = None) -> AsyncMeteoLuxClient:
+  """Return a client which gets the response for exactly the expected GET request."""
+
+  def handler(request: httpx2.Request) -> httpx2.Response:
+    assert request.method == 'GET'
+    assert str(request.url.copy_with(query=None)) == f'https://metapi.ana.lu/api/v1{path}'
+    assert dict(request.url.params) == (params or {})
+    return response
+
+  return AsyncMeteoLuxClient(session=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
+
+
 @pytest.mark.asyncio
-async def test_get_atc_report_success(respx_mock) -> None:
+async def test_default_session() -> None:
   """
-  Test the successful response of get_atc_report using the respx fixture.
+  Test that a client without a session creates its own and closes it.
+  """
+  client = AsyncMeteoLuxClient(timeout=5)
+  assert isinstance(client.client, httpx2.AsyncClient)
+  assert client.client.timeout == httpx2.Timeout(5)
+
+  await client.close()
+  assert client.client.is_closed
+
+
+@pytest.mark.asyncio
+async def test_get_atc_report_success() -> None:
+  """
+  Test the successful response of get_atc_report.
   """
   # Mock the response data to match the new nested Pydantic model
   mock_response_data: dict[str, Any] = {
@@ -36,11 +63,7 @@ async def test_get_atc_report_success(respx_mock) -> None:
     }
   }
 
-  # Mock the specific GET request using the full URL
-  respx_mock.get('https://metapi.ana.lu/api/v1/atc/report').mock(return_value=httpx.Response(200, json=mock_response_data))
-
-  # Instantiate the client inside the test
-  client = AsyncMeteoLuxClient()
+  client = mock_client('/atc/report', httpx2.Response(200, json=mock_response_data))
 
   # Call the client method
   atc_report = await client.get_atc_report()
@@ -55,7 +78,7 @@ async def test_get_atc_report_success(respx_mock) -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_bookmarks_success(respx_mock) -> None:
+async def test_get_bookmarks_success() -> None:
   """
   Test the successful response of get_bookmarks.
   """
@@ -86,21 +109,17 @@ async def test_get_bookmarks_success(respx_mock) -> None:
     },
   }
 
-  # Mock the specific GET request with query parameters using the full URL
-  respx_mock.get('https://metapi.ana.lu/api/v1/metapp/bookmarks', params={'langcode': 'en', 'lat': 49.6116, 'long': 6.1319}).mock(
-    return_value=httpx.Response(200, json=mock_response_data)
-  )
-
-  client = AsyncMeteoLuxClient()
+  client = mock_client('/metapp/bookmarks', httpx2.Response(200, json=mock_response_data), params={'langcode': 'en', 'lat': '49.6116', 'long': '6.1319'})
   bookmarks = await client.get_bookmarks(langcode='en', lat=49.6116, long=6.1319)
 
   assert isinstance(bookmarks, Bookmarks)
+  assert bookmarks.nearest_city is not None
   assert bookmarks.nearest_city.name == 'Luxembourg'
   assert len(bookmarks.cities) == 1
 
 
 @pytest.mark.asyncio
-async def test_get_weather_success(respx_mock) -> None:
+async def test_get_weather_success() -> None:
   """
   Test the successful response of get_weather.
   """
@@ -2076,11 +2095,7 @@ async def test_get_weather_success(respx_mock) -> None:
   """
   mock_response_data = json.loads(mock_response_data_str)
 
-  respx_mock.get('https://metapi.ana.lu/api/v1/metapp/weather', params={'lat': 49.6116, 'long': 6.1319, 'langcode': 'en'}).mock(
-    return_value=httpx.Response(200, json=mock_response_data)
-  )
-
-  client = AsyncMeteoLuxClient()
+  client = mock_client('/metapp/weather', httpx2.Response(200, json=mock_response_data), params={'lat': '49.6116', 'long': '6.1319', 'langcode': 'en'})
   weather_response = await client.get_weather(lat=49.6116, long=6.1319, langcode='en')
 
   assert isinstance(weather_response, WeatherResponse)
@@ -2089,7 +2104,7 @@ async def test_get_weather_success(respx_mock) -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_observations_metadata_hvd_success(respx_mock) -> None:
+async def test_get_observations_metadata_hvd_success() -> None:
   """
   Test the successful response of get_observations_metadata_hvd.
   """
@@ -2130,9 +2145,7 @@ async def test_get_observations_metadata_hvd_success(respx_mock) -> None:
   """
   mock_response_data = json.loads(mock_response_data_str)
 
-  respx_mock.get('https://metapi.ana.lu/api/v1/hvd/observations/metadata').mock(return_value=httpx.Response(200, json=mock_response_data))
-
-  client = AsyncMeteoLuxClient()
+  client = mock_client('/hvd/observations/metadata', httpx2.Response(200, json=mock_response_data))
   metadata = await client.get_observations_metadata_hvd()
 
   assert isinstance(metadata, ObservationMetadataResponse)
@@ -2142,12 +2155,90 @@ async def test_get_observations_metadata_hvd_success(respx_mock) -> None:
 
 
 @pytest.mark.asyncio
-async def test_error_handling(respx_mock) -> None:
+async def test_error_handling() -> None:
   """
-  Test that an HTTP error status code raises an httpx.HTTPStatusError.
+  Test that a 404 status code raises a NotFoundError.
   """
-  respx_mock.get('https://metapi.ana.lu/api/v1/atc/report').mock(return_value=httpx.Response(404, json={'detail': 'Not Found'}))
-
-  client = AsyncMeteoLuxClient()
+  client = mock_client('/atc/report', httpx2.Response(404, json={'detail': 'Not Found'}))
   with pytest.raises(NotFoundError):
     await client.get_atc_report()
+
+
+@pytest.mark.asyncio
+async def test_other_http_error() -> None:
+  """
+  Test that HTTP errors other than 404 are raised as httpx2 errors.
+  """
+  client = mock_client('/atc/report', httpx2.Response(500))
+  with pytest.raises(httpx2.HTTPStatusError):
+    await client.get_atc_report()
+
+
+@pytest.mark.asyncio
+async def test_invalid_json() -> None:
+  """
+  Test that a response which is not JSON raises a pydantic error.
+  """
+  client = mock_client('/atc/report', httpx2.Response(200, text='<html>Maintenance</html>'))
+  with pytest.raises(ValidationError):
+    await client.get_atc_report()
+
+
+@pytest.mark.asyncio
+async def test_stream_image() -> None:
+  """
+  Test that an image is requested from the API and returned.
+  """
+  client = mock_client('/metapp/image/radar.jpeg', httpx2.Response(200, content=b'image'))
+  response = await client.stream_image('radar.jpeg')
+  assert response.content == b'image'
+
+
+@pytest.mark.asyncio
+async def test_stream_image_not_found() -> None:
+  """
+  Test that a missing image raises a NotFoundError.
+  """
+  client = mock_client('/metapp/image/missing.jpeg', httpx2.Response(404))
+  with pytest.raises(NotFoundError):
+    await client.stream_image('missing.jpeg')
+
+
+@pytest.mark.asyncio
+async def test_station_information() -> None:
+  """
+  Test that station data is returned as the API sends it.
+  """
+  station = {'id': 'LUX0000001'}
+  client = mock_client('/hvd/stations/LUX0000001', httpx2.Response(200, json={'data': station}))
+  assert await client.get_station_information_hvd('LUX0000001') == {'data': station}
+
+  client = mock_client('/hvd/stations', httpx2.Response(200, json={'data': [station]}))
+  assert await client.get_all_station_information_hvd() == {'data': [station]}
+
+
+@pytest.mark.asyncio
+async def test_add_observation() -> None:
+  """
+  Test that an observation is sent as JSON.
+  """
+
+  def handler(request: httpx2.Request) -> httpx2.Response:
+    assert request.method == 'POST'
+    assert str(request.url) == 'https://metapi.ana.lu/api/v1/metapp/observation'
+    assert json.loads(request.content) == {'lat': 49.6, 'long': 6.1, 'description': 'Rain', 'weather': 1}
+    return httpx2.Response(201, json='created')
+
+  client = AsyncMeteoLuxClient(session=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
+  observation = InObservation(lat=49.6, long=6.1, description='Rain', weather=1)
+  assert await client.add_observation(observation) == 'created'
+
+
+@pytest.mark.asyncio
+async def test_close_keeps_passed_session_open() -> None:
+  """
+  Test that a session passed by the caller is not closed.
+  """
+  async with httpx2.AsyncClient() as session:
+    await AsyncMeteoLuxClient(session=session).close()
+    assert not session.is_closed

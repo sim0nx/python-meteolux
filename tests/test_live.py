@@ -16,7 +16,6 @@ from meteolux.models import (
 pytestmark = pytest.mark.live
 
 
-@pytest.mark.xfail(reason='The endpoint consistently returns HTTP 404 Not Found.')
 @pytest.mark.asyncio
 async def test_get_atc_report_live() -> None:
   """Test the live get_atc_report endpoint.
@@ -88,5 +87,30 @@ async def test_live_error_handling_not_found() -> None:
   try:
     with pytest.raises(NotFoundError):
       await client.get_station_information_hvd(station_id='non-existent-station')
+  finally:
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_image_live() -> None:
+  """Test that a radar image listed by the weather endpoint can be fetched."""
+  client = AsyncMeteoLuxClient()
+  try:
+    weather_response = await client.get_weather(lat=49.6116, long=6.1319)
+    filename = weather_response.radar.real_time[0].url.rsplit('/', 1)[-1]
+    response = await client.stream_image(filename)
+    assert len(response.content) > 0
+  finally:
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_station_information_live() -> None:
+  """Test that the listed stations can be fetched by ID."""
+  client = AsyncMeteoLuxClient()
+  try:
+    stations = await client.get_all_station_information_hvd()
+    station = stations['data'][0]
+    assert (await client.get_station_information_hvd(station['id']))['data'] == station
   finally:
     await client.close()
